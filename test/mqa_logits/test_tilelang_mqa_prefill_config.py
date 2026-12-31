@@ -37,7 +37,9 @@ def test_mqa_logits_weighted_dispatch_resolves_every_arch():
 
     assert weighted_938.__module__.endswith("kernels.gfx938.mqa")
     assert weighted_936.__module__.endswith("kernels.common.mqa")
-    assert weighted_946.__module__.endswith("kernels.common.mqa")
+    assert weighted_946.__module__.endswith("kernels.gfx946.mqa")
+    qsa_946 = _resolve_for_arch("qsa_mqa_prefill", "gfx946")
+    assert qsa_946.__module__.endswith("kernels.gfx946.mqa")
 
 
 def test_weighted_dispatch_unknown_op_raises():
@@ -305,3 +307,142 @@ def test_gfx938_fp8_config_does_not_change_bf16():
     h4_64k = get_config_fp8(4608, 65536, 72, num_heads=4)
     assert h4_64k == get_config(4608, 65536, 72, num_heads=4)
     assert h4_64k.n_tile_phases == 32
+
+
+def test_gfx946_prefill_config_and_dual_die_helpers():
+    from boltops.mqa_logits.tilelang.configs.mqa_prefill import (
+        resolve_get_config_fp8,
+        resolve_get_config_weighted,
+    )
+    from boltops.mqa_logits.tilelang.configs.mqa_prefill.gfx946 import (
+        LDS_BUDGET_BYTES,
+        compute_lds_bytes,
+        get_config,
+        get_config_fp8,
+        get_config_weighted,
+        logical_cta_id,
+        select_dual_die_layout,
+    )
+
+    assert resolve_get_config("gfx946") is get_config
+    assert resolve_get_config_weighted("gfx946") is get_config_weighted
+    assert resolve_get_config_fp8("gfx946") is get_config_fp8
+    assert LDS_BUDGET_BYTES == 128 * 1024
+
+    # All standard BF16/FP8 WASP tiles up to logical-M=256, N=128 fit in 128 KiB without overlay.
+    for heads in (4, 8, 32, 64):
+        block_q = 256 // heads
+        _, _, _, bf16_overlay = compute_lds_bytes(
+            block_q, 128, heads, head_dim=128, elem_bytes=2, scale_bytes=0
+        )
+        _, _, _, fp8_overlay = compute_lds_bytes(
+            block_q, 128, heads, head_dim=128, elem_bytes=1, scale_bytes=4
+        )
+        assert bf16_overlay is False
+        assert fp8_overlay is False
+
+    # Dual-die logical CTA interleaving is a bijection on both even and odd grid sizes.
+    for grid in (16, 7):
+        mapped = [logical_cta_id(i, grid, dual_die=True) for i in range(grid)]
+        assert sorted(mapped) == list(range(grid))
+    assert logical_cta_id(0, 16, dual_die=True) == 0
+    assert logical_cta_id(1, 16, dual_die=True) == 8
+    assert logical_cta_id(3, 7, dual_die=True) == 5
+
+    mode, group = select_dual_die_layout(16, 16, num_dies=2)
+    assert mode in ("row", "group_m", "group_n")
+    assert group >= 1
+
+    # H=32 FP8 defaults to the fused-VALU (block_q=8, block_n=64) schedule.
+    h32_fp8_3k = get_config_fp8(3072, 3072, 48, num_heads=32)
+    assert (h32_fp8_3k.block_q, h32_fp8_3k.block_n, h32_fp8_3k.n_tile_phases) == (
+        8,
+        64,
+        1,
+    )
+    assert h32_fp8_3k.split_n == 1
+    assert h32_fp8_3k.rows_divisible is True
+
+    h32_fp8_tiny = get_config_fp8(4, 16384, 48, num_heads=32)
+    assert (h32_fp8_tiny.block_q, h32_fp8_tiny.block_n) == (2, 128)
+    assert h32_fp8_tiny.rows_divisible is True
+
+    h32_fp8_small = get_config_fp8(8, 257, 48, num_heads=32)
+    assert (h32_fp8_small.block_q, h32_fp8_small.block_n) == (4, 64)
+    assert h32_fp8_small.split_n == 1
+    assert h32_fp8_small.rows_divisible is True
+
+    h32_fp8_512 = get_config_fp8(512, 4096, 96, num_heads=32)
+    assert (h32_fp8_512.block_q, h32_fp8_512.block_n, h32_fp8_512.split_n) == (
+        8,
+        64,
+        3,
+    )
+
+    # Non-H32 FP8 configs preserve the base policy.
+    assert get_config_fp8(3072, 3072, 48, num_heads=4) == get_config(
+        3072, 3072, 48, num_heads=4
+    )
+
+
+
+@pytest.mark.parametrize(
+    "rows,keys,expected_bq,expected_bn",
+    [
+        (4, 126976, 2, 128),
+        (23, 123904, 4, 64),
+        (205, 61440, 8, 64),
+        (512, 30720, 8, 64),
+        (1057, 15872, 8, 64),
+        (1280, 8192, 8, 64),
+    ],
+)
+@pytest.mark.parametrize("cu_count", [48, 96])
+def test_prefill_fp8_h32_representative_configs_and_tail_plan(
+    rows: int, keys: int, expected_bq: int, expected_bn: int, cu_count: int
+):
+    from boltops.mqa_logits.tilelang.configs.mqa_prefill.gfx946 import (
+        get_config_fp8,
+        mqa_grouped_tail_id,
+        mqa_tail_group_width,
+        resolve_mqa_tail_plan,
+        select_mqa_dual_die_layout,
+    )
+
+    cfg = get_config_fp8(rows, keys, cu_count, num_heads=32)
+    assert (cfg.block_q, cfg.block_n) == (expected_bq, expected_bn)
+    assert cfg.split_n >= 1
+    assert cfg.rows_divisible is (rows % expected_bq == 0)
+
+    q_blocks = (rows + cfg.block_q - 1) // cfg.block_q
+    n_tiles = (keys + cfg.block_n - 1) // cfg.block_n
+    wg_per_cu = 3 if cfg.block_q == 2 and cfg.block_n == 128 else 2
+    wave_wgs = cu_count * wg_per_cu
+    layout_kind, group_size = select_mqa_dual_die_layout(
+        q_blocks,
+        cfg.split_n,
+        q_tile_bytes=cfg.block_q * 32 * 128,
+        kv_slice_bytes=max(1, (keys // cfg.split_n) * 128),
+        wave_wgs=wave_wgs,
+        dual_die=cu_count >= 96,
+        n_tiles=n_tiles,
+    )
+    assert layout_kind in ("row", "group_m", "group_n")
+    assert group_size >= 1
+
+    tail_rects, tail_tiles, main_blocks, tail_factor = resolve_mqa_tail_plan(
+        q_blocks,
+        cfg.split_n,
+        wave_wgs,
+        layout_kind=layout_kind,
+        group_size=group_size,
+        n_tiles=n_tiles,
+    )
+    if tail_tiles > 0:
+        assert tail_factor in (2, 4)
+        assert 1 <= len(tail_rects) <= 3
+        assert sum(r[5] for r in tail_rects) == tail_tiles
+        assert main_blocks % wave_wgs == 0
+        gw = mqa_tail_group_width(tail_rects, tail_tiles, wave_wgs)
+        mapped = [mqa_grouped_tail_id(i, gw, tail_tiles) for i in range(tail_tiles)]
+        assert sorted(mapped) == list(range(tail_tiles))
